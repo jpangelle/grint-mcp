@@ -308,7 +308,7 @@ Example: "how many times have I parred hole 3 at Jimmy Clay"
         "Save hole scores (strokes, and putts when given) to today's rounds on TheGrint, the same as typing them into the scorecard. " +
         "Works on the user's own round; for friends in the group it saves to their round only if TheGrint lets the user edit it " +
         "(as when the user is the owner of a linked group round), and reports clearly when it doesn't. Only rounds dated today " +
-        "(or `date`) are touched; other holes, penalties and fairways stay as they are. Every save is read back and checked. " +
+        "(or `date`) are touched, a round still in progress is preferred, and a hole that already has a score is never changed unless overwrite is set; other holes, penalties and fairways stay as they are. Every save is read back and checked. " +
         "Use it when the user reports scores during a round, e.g. 'I had a 42' = 4 strokes, 2 putts.",
       inputSchema: {
         scores: z
@@ -323,9 +323,13 @@ Example: "how many times have I parred hole 3 at Jimmy Clay"
           .min(1),
         date: z.string().optional().describe("YYYY-MM-DD of the round. Defaults to today in `timezone`."),
         timezone: z.string().optional().describe("IANA time zone for 'today'. Defaults to America/Chicago."),
+        overwrite: z
+          .boolean()
+          .optional()
+          .describe("Replace holes that already have a score. Only after the user confirms the exact round and hole; never by default."),
       },
     },
-    async ({ scores, date, timezone = "America/Chicago" }) => {
+    async ({ scores, date, timezone = "America/Chicago", overwrite = false }) => {
       try {
         const day = date ?? new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date());
         const client = (ctx.client ??= ctx.createClient());
@@ -358,14 +362,31 @@ Example: "how many times have I parred hole 3 at Jimmy Clay"
 
         const nameOf = (id) => db.prepare("SELECT name FROM golfers WHERE id = ?").get(id)?.name ?? id;
         const saved = [];
-        for (const [gid, list] of byGolfer) {
+        for (let [gid, list] of byGolfer) {
           const today = (await client.listRoundsFor(gid, { maxPages: 1 })).filter((r) => r.date === day);
           if (!today.length) {
             problems.push(`${nameOf(gid)} has no round dated ${day} on TheGrint yet.`);
             continue;
           }
-          // With several rounds today (say a posted one and a new one), use the newest: TheGrint's ids only go up.
-          const round = today.sort((a, b) => Number(b.id) - Number(a.id))[0];
+          // Prefer a round still in progress (holes left to play), newest first: TheGrint's ids only go up.
+          today.sort((a, b) => Number(b.id) - Number(a.id));
+          const cards = await Promise.all(today.map((r) => client.getScorecard(r)));
+          const filled = (c) => c.holes.filter((h) => h.strokes !== null).length;
+          const expected = (c) => (c.roundType === "18" ? 18 : 9);
+          let idx = cards.findIndex((c) => filled(c) < expected(c));
+          if (idx < 0) idx = 0;
+          const round = today[idx];
+          const before = cards[idx];
+          // Never overwrite a hole that already has a score unless asked to.
+          const blocked = overwrite ? [] : list.filter((sc) => before.holes[sc.hole - 1]?.strokes != null);
+          for (const sc of blocked) {
+            const h = before.holes[sc.hole - 1];
+            problems.push(
+              `${nameOf(gid)} hole ${sc.hole} already shows ${h.strokes}${h.putts != null ? ` (${h.putts} putts)` : ""} in the ${round.date} round at ${round.courseName}; not changed. Pass overwrite: true only if the user confirms that round and hole.`,
+            );
+          }
+          list = list.filter((sc) => !blocked.includes(sc));
+          if (!list.length) continue;
           try {
             const after = await client.updateHoleScores(round, list);
             for (const sc of list) {
