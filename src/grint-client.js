@@ -235,6 +235,11 @@ export class GrintClient {
     return this.getScorecard(round);
   }
 
+  // A live (in-progress) round's scorecard. One page shows the whole group.
+  async getLiveScorecard(liveId) {
+    return parseLiveScorecard(await this.request(`/live_scores/scorecards/${liveId}`));
+  }
+
   // Hole-by-hole data for one round, from its scorecard page.
   async getScorecard(round) {
     const path = `/score/edit_score/${round.id}${round.nine ? `/${round.nine}` : ""}?handicap_company_id=${this.handicapCompanyId}`;
@@ -331,12 +336,58 @@ export function parseLiveScores(html) {
   box.find('a[href*="/profile/index/"]').each((_, a) => {
     profiles.push({ userId: $(a).attr("href").match(/profile\/index\/(\d+)/)?.[1], name: $(a).text().trim() || null });
   });
+  // Each player's live round is a row whose id is the live-score id.
+  const rows = [];
+  box.find("tr.view-scorecard[id]").each((_, tr) => {
+    const $tr = $(tr);
+    const tds = $tr.children("td");
+    const nameCell = tds.eq(1);
+    const name = nameCell.find("span").first().text().trim();
+    const course = nameCell.clone().children().remove().end().text().replace(/\s+/g, " ").trim();
+    const status = tds.eq(2).text().replace(/\s+/g, " ").trim();
+    rows.push({ liveId: $tr.attr("id"), name, course, status, finished: /finished/i.test(status) });
+  });
   return {
     found: box.length > 0,
+    rows,
     text: text.slice(0, 4000),
     scores: [...new Map(scores.map((s) => [s.id, s])).values()],
     profiles,
   };
+}
+
+// Parses /live_scores/scorecards/<id>: a header table (hole, tee yardage, par,
+// index rows) and one table per player with read-only scH1..scH18 inputs.
+export function parseLiveScorecard(html) {
+  const $ = cheerio.load(html);
+  // Header rows read "par 4 3 ... 36 | 5 4 ... 36 72" (with out/in/total) or
+  // "index 7 15 ..." (18 values only). Keep the 18 hole values.
+  const rowNums = (label) => {
+    const tr = $("tr").filter((_, el) => $(el).children("td").first().text().trim().toLowerCase() === label).first();
+    const vals = tr
+      .children("td")
+      .slice(1)
+      .map((_, td) => $(td).text().trim())
+      .get()
+      .filter((v) => v !== "")
+      .map(Number)
+      .filter(Number.isFinite);
+    if (vals.length >= 21) return [...vals.slice(0, 9), ...vals.slice(10, 19)];
+    return vals.slice(0, 18);
+  };
+  const players = [];
+  $("table.user-input.score").each((_, tb) => {
+    const link = $(tb).find("td.role a").first();
+    const liveId = link.attr("href")?.match(/scorecards?\/(\d+)/)?.[1] ?? null;
+    const holes = [];
+    for (let h = 1; h <= 18; h++) {
+      const v = num($(tb).find(`input[name="scH${h}"]`).val());
+      holes.push(v && v > 0 ? v : null);
+    }
+    const hcp = num($(tb).find("td.total.hcp").first().text());
+    players.push({ name: link.text().trim(), liveId, courseHandicap: hcp, holes });
+  });
+  return { par: rowNums("par"), hcpIndex: rowNums("index"), players };
 }
 
 // Parses <tr> rows from the "My Scores" table.

@@ -164,5 +164,25 @@ assert.deepEqual(
 assert.equal(buildScoreForm("<html>read only</html>", [{ hole: 1, strokes: 4 }]), null);
 assert.throws(() => buildScoreForm(editPage, [{ hole: 1, strokes: 4, putts: 4 }]));
 
+// Live round parsing.
+const { parseLiveScorecard, parseLiveScores: pls } = await import("../src/grint-client.js");
+const board = pls(`<div id="ListliveScores"><table><tr id="74088021" class="tr-cursor-pointer view-scorecard"><td><img></td><td><span class="text-blue mb-0"> Jp Angelle </span><br> The Jimmy Clay Golf Course </td><td class="text-center"><div> Thru 1 <br><span> E </span></div></td></tr>
+<tr id="74079878" class="tr-cursor-pointer view-scorecard"><td><img></td><td><span> Jp Angelle </span><br> Morris Williams Golf Course </td><td><div> Finished <br><span> +17 </span></div></td></tr></table></div>`);
+assert.deepEqual(board.rows.map((r) => [r.liveId, r.name, r.course, r.finished]), [
+  ["74088021", "Jp Angelle", "The Jimmy Clay Golf Course", false],
+  ["74079878", "Jp Angelle", "Morris Williams Golf Course", true],
+]);
+const hdr = (label, vals) => `<tr><td class="role">${label}</td>${vals.map((v) => `<td class="data-entry">${v}</td>`).join("")}</tr>`;
+const ptab = (name, id, scores, hcp) => `<table class="user-input score"><tr class="title input-score"><td class="role"><a href="https://thegrint.com/live_scores/scorecard/${id}" class="link-score"> ${name} </a></td>${scores.map((v, i) => `<td class="data-entry"><input readonly name="scH${i + 1}" value="${v}"></td>`).join("")}<td class="total hcp">${hcp}</td></tr></table>`;
+const PARS = [4, 3, 4, 5, 3, 4, 5, 4, 4, 5, 4, 3, 4, 3, 4, 5, 4, 4];
+const liveCard = parseLiveScorecard(`<table>${hdr("hole", [...Array(18).keys()].map((i) => i + 1))}${hdr("par", [...PARS.slice(0, 9), 36, ...PARS.slice(9), 36, 72])}${hdr("index", IDX)}</table>
+${ptab("Jp Angelle", "74088021", ["4", ...Array(17).fill("")], 12)}${ptab("Travis Varady", "74088023", ["5", "6", ...Array(16).fill("")], 24)}`);
+assert.deepEqual(liveCard.par, PARS);
+assert.deepEqual(liveCard.hcpIndex, IDX);
+assert.deepEqual(liveCard.players.map((p) => [p.name, p.liveId, p.courseHandicap, p.holes.filter(Boolean)]), [
+  ["Jp Angelle", "74088021", 12, [4]],
+  ["Travis Varady", "74088023", 24, [5, 6]],
+]);
+
 console.log("All offline tests passed.");
 fs.rmSync(tmp, { recursive: true, force: true });

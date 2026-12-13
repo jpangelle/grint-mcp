@@ -69,7 +69,7 @@ Use them whenever the user asks about their own golf game, even if they don't me
 - trends and comparisons: this year vs last, month by month, front nine vs back nine, one course vs another
 - strategy or practice advice based on how they have actually played
 They also hold the rounds of the user's TheGrint friends (golfer_name / is_me columns), so they can compare against or answer questions about friends.
-During a round in progress (for example a skins game), use get_live_scores to read today's hole-by-hole scores straight from TheGrint, and enter_scores to save scores the user reports.
+During a round in progress (for example a skins game), use get_live_scores to read today's hole-by-hole scores straight from TheGrint.
 Start with grint_overview to get exact course names, then answer with query_grint_data.`;
 
 // Each transport (stdio, or one per HTTP request) gets its own McpServer.
@@ -277,13 +277,61 @@ Example: "how many times have I parred hole 3 at Jimmy Clay"
           });
         }
 
+        // Rounds in progress live in TheGrint's live-scoring system, not the score list.
+        // One live scorecard page shows the whole group, so fetch one page per group.
+        const byName = new Map(db.prepare("SELECT id, name, is_me FROM golfers").all().map((g) => [g.name?.trim().toLowerCase(), g]));
+        const covered = new Set();
+        const liveResults = [];
+        for (const row of live.rows.filter((r) => !r.finished)) {
+          if (covered.has(row.liveId)) continue;
+          let card;
+          try {
+            card = await client.getLiveScorecard(row.liveId);
+          } catch {
+            continue;
+          }
+          const players = card.players.length ? card.players : [{ name: row.name, liveId: row.liveId, holes: [] }];
+          players.forEach((p) => p.liveId && covered.add(p.liveId));
+          if (!players.some((p) => byName.get(p.name.toLowerCase())?.is_me)) continue; // only your group
+          for (const p of players) {
+            const g = byName.get(p.name.toLowerCase());
+            const gid = g ? String(g.id) : null;
+            if (!group && gid !== me && !named.has(gid)) continue;
+            const holes = p.holes
+              .map((strokes, i) => (strokes ? { hole: i + 1, strokes, par: card.par[i] ?? null, hcp_index: card.hcpIndex[i] ?? null } : null))
+              .filter(Boolean);
+            if (gid) found.add(gid);
+            liveResults.push({
+              golfer: g?.name ?? p.name,
+              golfer_id: gid,
+              is_me: gid === me,
+              source: "live",
+              live_id: p.liveId,
+              date: day,
+              course: row.course,
+              course_handicap: p.courseHandicap ?? null,
+              holes_entered: holes.length,
+              last_hole: holes.at(-1)?.hole ?? null,
+              holes,
+              scorecard: { par: card.par, hcp_index: card.hcpIndex },
+            });
+          }
+        }
+        if (liveResults.length) {
+          // A golfer with a round in progress: show that one, not an earlier finished round.
+          const liveIds = new Set(liveResults.map((x) => x.golfer_id));
+          results = [...liveResults, ...results.filter((x) => !liveIds.has(x.golfer_id))];
+        }
+
         // In group mode, keep only rounds at the same course as yours (plus anyone named explicitly).
         const mine = results.find((x) => x.is_me);
-        if (group && mine?.course_id) {
+        if (group && mine?.source === "live") {
+          results = results.filter((x) => x.source === "live" || named.has(x.golfer_id));
+        } else if (group && mine?.course_id) {
           results = results.filter((x) => x.course_id === mine.course_id || named.has(x.golfer_id));
         }
         // The full scorecard only needs sending once.
-        results.forEach((x, i) => i > 0 && x.course_id === results[0].course_id && delete x.scorecard);
+        results.forEach((x, i) => i > 0 && (x.course_id ?? x.course) === (results[0].course_id ?? results[0].course) && delete x.scorecard);
 
         return text({
           date: day,
@@ -300,112 +348,10 @@ Example: "how many times have I parred hole 3 at Jimmy Clay"
     },
   );
 
-  server.registerTool(
-    "enter_scores",
-    {
-      title: "Enter hole scores on TheGrint",
-      description:
-        "Save hole scores (strokes, and putts when given) to today's rounds on TheGrint, the same as typing them into the scorecard. " +
-        "Works on the user's own round; for friends in the group it saves to their round only if TheGrint lets the user edit it " +
-        "(as when the user is the owner of a linked group round), and reports clearly when it doesn't. Only rounds dated today " +
-        "(or `date`) are touched, a round still in progress is preferred, and a hole that already has a score is never changed unless overwrite is set; other holes, penalties and fairways stay as they are. Every save is read back and checked. " +
-        "Use it when the user reports scores during a round, e.g. 'I had a 42' = 4 strokes, 2 putts.",
-      inputSchema: {
-        scores: z
-          .array(
-            z.object({
-              player: z.string().optional().describe("Friend's name as on TheGrint (e.g. 'Travis', 'Stokes'). Leave out for the user."),
-              hole: z.number().int().min(1).max(18),
-              strokes: z.number().int().min(1).max(20),
-              putts: z.number().int().min(0).max(19).optional(),
-            }),
-          )
-          .min(1),
-        date: z.string().optional().describe("YYYY-MM-DD of the round. Defaults to today in `timezone`."),
-        timezone: z.string().optional().describe("IANA time zone for 'today'. Defaults to America/Chicago."),
-        overwrite: z
-          .boolean()
-          .optional()
-          .describe("Replace holes that already have a score. Only after the user confirms the exact round and hole; never by default."),
-      },
-    },
-    async ({ scores, date, timezone = "America/Chicago", overwrite = false }) => {
-      try {
-        const day = date ?? new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date());
-        const client = (ctx.client ??= ctx.createClient());
-        if (!client.loggedIn) await client.login();
-        const { db } = ctx.cache;
-        ctx.cache.ensureMe(client.userId);
-        if (!db.prepare("SELECT 1 FROM golfers WHERE is_me = 0 LIMIT 1").get()) ctx.cache.saveGolfers(await client.listFriends());
-        const me = String(client.userId);
-        const meName = db.prepare("SELECT name FROM golfers WHERE id = ?").get(me)?.name ?? "";
-
-        const problems = [];
-        const resolve = (name) => {
-          const q = (name ?? "").trim().toLowerCase();
-          if (!q || ["me", "i", "myself"].includes(q) || (meName && (meName.toLowerCase() === q || meName.toLowerCase().split(/\s+/).includes(q)))) return me;
-          const hits = db.prepare("SELECT id, name FROM golfers WHERE is_me = 0 AND name LIKE ?").all(`%${name.trim()}%`);
-          const exact = hits.find((h) => h.name?.toLowerCase() === q);
-          if (exact) return String(exact.id);
-          if (hits.length === 1) return String(hits[0].id);
-          problems.push(hits.length ? `"${name}" matches ${hits.map((h) => h.name).join(", ")}; use a fuller name.` : `No TheGrint friend matches "${name}".`);
-          return null;
-        };
-
-        const byGolfer = new Map();
-        for (const sc of scores) {
-          const gid = resolve(sc.player);
-          if (!gid) continue;
-          if (!byGolfer.has(gid)) byGolfer.set(gid, []);
-          byGolfer.get(gid).push(sc);
-        }
-
-        const nameOf = (id) => db.prepare("SELECT name FROM golfers WHERE id = ?").get(id)?.name ?? id;
-        const saved = [];
-        for (let [gid, list] of byGolfer) {
-          const today = (await client.listRoundsFor(gid, { maxPages: 1 })).filter((r) => r.date === day);
-          if (!today.length) {
-            problems.push(`${nameOf(gid)} has no round dated ${day} on TheGrint yet.`);
-            continue;
-          }
-          // Prefer a round still in progress (holes left to play), newest first: TheGrint's ids only go up.
-          today.sort((a, b) => Number(b.id) - Number(a.id));
-          const cards = await Promise.all(today.map((r) => client.getScorecard(r)));
-          const filled = (c) => c.holes.filter((h) => h.strokes !== null).length;
-          const expected = (c) => (c.roundType === "18" ? 18 : 9);
-          let idx = cards.findIndex((c) => filled(c) < expected(c));
-          if (idx < 0) idx = 0;
-          const round = today[idx];
-          const before = cards[idx];
-          // Never overwrite a hole that already has a score unless asked to.
-          const blocked = overwrite ? [] : list.filter((sc) => before.holes[sc.hole - 1]?.strokes != null);
-          for (const sc of blocked) {
-            const h = before.holes[sc.hole - 1];
-            problems.push(
-              `${nameOf(gid)} hole ${sc.hole} already shows ${h.strokes}${h.putts != null ? ` (${h.putts} putts)` : ""} in the ${round.date} round at ${round.courseName}; not changed. Pass overwrite: true only if the user confirms that round and hole.`,
-            );
-          }
-          list = list.filter((sc) => !blocked.includes(sc));
-          if (!list.length) continue;
-          try {
-            const after = await client.updateHoleScores(round, list);
-            for (const sc of list) {
-              const h = after.holes[sc.hole - 1];
-              const ok = h.strokes === sc.strokes && (sc.putts === undefined || h.putts === sc.putts);
-              const entry = { player: nameOf(gid), hole: sc.hole, strokes: h.strokes, putts: h.putts, round_id: round.id, course: round.courseName };
-              if (ok) saved.push(entry);
-              else problems.push(`${nameOf(gid)} hole ${sc.hole}: TheGrint still shows ${h.strokes ?? "nothing"}${h.putts != null ? ` (${h.putts} putts)` : ""} after saving ${sc.strokes}${sc.putts !== undefined ? ` (${sc.putts} putts)` : ""}. It may not let you edit this round.`);
-            }
-          } catch (e) {
-            problems.push(`${nameOf(gid)}: ${e.message}`);
-          }
-        }
-        return { ...text({ date: day, saved, problems }), ...(saved.length ? {} : { isError: true }) };
-      } catch (e) {
-        return fail(`Could not save scores: ${e.message}`);
-      }
-    },
-  );
+  // enter_scores was removed: rounds in progress live in TheGrint's live-scoring
+  // system, which the website can only view, so a website save could only hit a
+  // finished round. Writing needs the mobile app's API (not yet known).
+  // GrintClient.updateHoleScores is kept for that work.
 
   return server;
 }
