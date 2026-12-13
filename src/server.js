@@ -364,13 +364,14 @@ Example: "how many times have I parred hole 3 at Jimmy Clay"
             problems.push(`${nameOf(gid)} has no round dated ${day} on TheGrint yet.`);
             continue;
           }
-          const round = today[0];
+          // With several rounds today (say a posted one and a new one), use the newest: TheGrint's ids only go up.
+          const round = today.sort((a, b) => Number(b.id) - Number(a.id))[0];
           try {
             const after = await client.updateHoleScores(round, list);
             for (const sc of list) {
               const h = after.holes[sc.hole - 1];
               const ok = h.strokes === sc.strokes && (sc.putts === undefined || h.putts === sc.putts);
-              const entry = { player: nameOf(gid), hole: sc.hole, strokes: h.strokes, putts: h.putts, round_id: round.id };
+              const entry = { player: nameOf(gid), hole: sc.hole, strokes: h.strokes, putts: h.putts, round_id: round.id, course: round.courseName };
               if (ok) saved.push(entry);
               else problems.push(`${nameOf(gid)} hole ${sc.hole}: TheGrint still shows ${h.strokes ?? "nothing"}${h.putts != null ? ` (${h.putts} putts)` : ""} after saving ${sc.strokes}${sc.putts !== undefined ? ` (${sc.putts} putts)` : ""}. It may not let you edit this round.`);
             }
