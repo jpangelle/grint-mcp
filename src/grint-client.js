@@ -211,6 +211,30 @@ export class GrintClient {
     return parseLiveScores(await this.request("/dashboard"));
   }
 
+  // Saves hole scores to a round through the website's scorecard form
+  // (/score/update_score), keeping every other field as TheGrint has it.
+  // `updates` is [{ hole, strokes, putts? }]; putts left out stay as they are.
+  // Returns the scorecard as TheGrint has it afterwards, so callers can verify.
+  async updateHoleScores(round, updates) {
+    if (!this.loggedIn) await this.login();
+    const path = `/score/edit_score/${round.id}${round.nine ? `/${round.nine}` : ""}?handicap_company_id=${this.handicapCompanyId}`;
+    let page = await this.raw(path);
+    if (isLoggedOutUrl(page.url)) {
+      await this.login();
+      page = await this.raw(path);
+    }
+    const form = buildScoreForm(page.text, updates);
+    if (!form) {
+      throw new Error(
+        `TheGrint doesn't offer an editable scorecard for round ${round.id} on its website (opened ${new URL(page.url).pathname}).`
+      );
+    }
+    const out = await this.raw(form.action, { method: "POST", form: form.fields });
+    if (isLoggedOutUrl(out.url)) throw new AuthError("Session rejected while saving scores.");
+    if (out.res.status >= 400) throw new Error(`TheGrint answered HTTP ${out.res.status} when saving scores.`);
+    return this.getScorecard(round);
+  }
+
   // Hole-by-hole data for one round, from its scorecard page.
   async getScorecard(round) {
     const path = `/score/edit_score/${round.id}${round.nine ? `/${round.nine}` : ""}?handicap_company_id=${this.handicapCompanyId}`;
@@ -363,6 +387,47 @@ export function parseScoreRows(html) {
     });
   });
   return rounds;
+}
+
+// Builds the update_score form submission from a scorecard page: every field as
+// the page has it, the tee from the hidden tees-db value (the tee <select> is
+// filled in by JavaScript), and the given hole scores. Returns null if the page
+// has no editable scorecard form.
+export function buildScoreForm(html, updates) {
+  const $ = cheerio.load(html);
+  const form = $('form[action*="update_score"]').first();
+  if (!form.length) return null;
+  const fields = {};
+  form.find("input[name], select[name], textarea[name]").each((_, el) => {
+    const $el = $(el);
+    const name = $el.attr("name");
+    const tag = el.tagName.toLowerCase();
+    const type = ($el.attr("type") || "").toLowerCase();
+    if (tag === "input" && (type === "checkbox" || type === "radio")) {
+      if ($el.is("[checked]")) fields[name] = $el.attr("value") ?? "on";
+      return;
+    }
+    if (tag === "input" && (type === "file" || type === "submit" || type === "button")) return;
+    if (tag === "select") {
+      const opt = $el.find("option[selected]").first();
+      fields[name] = (opt.length ? opt : $el.find("option").first()).attr("value") ?? "";
+      return;
+    }
+    fields[name] = $el.val() ?? "";
+  });
+  const tee = $(".tees-db").first().val() ?? $('input[name="tees-db"]').val();
+  if (tee) fields.tees = tee;
+  for (const u of updates) {
+    if (!(u.hole >= 1 && u.hole <= 18)) throw new Error(`Bad hole number ${u.hole}`);
+    if (!(u.strokes >= 1 && u.strokes <= 20)) throw new Error(`Bad stroke count ${u.strokes} on hole ${u.hole}`);
+    fields[`scH${u.hole}`] = String(u.strokes);
+    if (u.putts !== undefined && u.putts !== null) {
+      if (!(u.putts >= 0 && u.putts < u.strokes)) throw new Error(`Bad putts ${u.putts} on hole ${u.hole}`);
+      fields[`ptH${u.hole}`] = String(u.putts);
+    }
+  }
+  fields["score-changed"] = "true";
+  return { action: new URL(form.attr("action"), BASE).toString(), fields };
 }
 
 // Parses the scorecard (edit_score) page into per-hole arrays (index 0 = hole 1).

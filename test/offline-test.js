@@ -145,5 +145,24 @@ assert.deepEqual(live.scores, [{ id: "70000001", nine: null }]);
 assert.equal(live.profiles[0].name, "Sam Stokes");
 assert.equal(parseLiveScores(`<div id="ListliveScores"> </div>`).text, "");
 
+// Score entry: form building keeps other fields and sets the tee from tees-db.
+const { buildScoreForm } = await import("../src/grint-client.js");
+const editPage = `<form action="https://thegrint.com/score/update_score" method="post">
+<input type="hidden" name="id" value="50000001"><input type="hidden" name="userid1" value="1000001">
+<input type="hidden" id="score-changed" name="score-changed" value="false">
+<input type="checkbox" name="club_tournament" value="1"><input type="file" name="Filedata">
+<select name="month"><option value="01">01</option><option value="08" selected>08</option></select>
+<input type="hidden" class="tees-db" value="Blue"><select name="tees" id="tees"><option value="0">Select a tee</option></select>
+<input name="scH1" value="6"><input name="ptH1" value="3"><input name="pH1" value="w"><input name="fH1" value="3">
+<input name="scH2" value=""><input name="ptH2" value=""></form>`;
+const built = buildScoreForm(editPage, [{ hole: 2, strokes: 4, putts: 2 }]);
+assert.equal(built.action, "https://thegrint.com/score/update_score");
+assert.deepEqual(
+  { ...built.fields },
+  { id: "50000001", userid1: "1000001", "score-changed": "true", month: "08", tees: "Blue", scH1: "6", ptH1: "3", pH1: "w", fH1: "3", scH2: "4", ptH2: "2" }
+);
+assert.equal(buildScoreForm("<html>read only</html>", [{ hole: 1, strokes: 4 }]), null);
+assert.throws(() => buildScoreForm(editPage, [{ hole: 1, strokes: 4, putts: 4 }]));
+
 console.log("All offline tests passed.");
 fs.rmSync(tmp, { recursive: true, force: true });

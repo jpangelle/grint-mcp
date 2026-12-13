@@ -69,7 +69,7 @@ Use them whenever the user asks about their own golf game, even if they don't me
 - trends and comparisons: this year vs last, month by month, front nine vs back nine, one course vs another
 - strategy or practice advice based on how they have actually played
 They also hold the rounds of the user's TheGrint friends (golfer_name / is_me columns), so they can compare against or answer questions about friends.
-During a round in progress (for example a skins game), use get_live_scores to read today's hole-by-hole scores straight from TheGrint.
+During a round in progress (for example a skins game), use get_live_scores to read today's hole-by-hole scores straight from TheGrint, and enter_scores to save scores the user reports.
 Start with grint_overview to get exact course names, then answer with query_grint_data.`;
 
 // Each transport (stdio, or one per HTTP request) gets its own McpServer.
@@ -296,6 +296,91 @@ Example: "how many times have I parred hole 3 at Jimmy Clay"
         });
       } catch (e) {
         return fail(`Could not fetch live scores: ${e.message}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "enter_scores",
+    {
+      title: "Enter hole scores on TheGrint",
+      description:
+        "Save hole scores (strokes, and putts when given) to today's rounds on TheGrint, the same as typing them into the scorecard. " +
+        "Works on the user's own round; for friends in the group it saves to their round only if TheGrint lets the user edit it " +
+        "(as when the user is the owner of a linked group round), and reports clearly when it doesn't. Only rounds dated today " +
+        "(or `date`) are touched; other holes, penalties and fairways stay as they are. Every save is read back and checked. " +
+        "Use it when the user reports scores during a round, e.g. 'I had a 42' = 4 strokes, 2 putts.",
+      inputSchema: {
+        scores: z
+          .array(
+            z.object({
+              player: z.string().optional().describe("Friend's name as on TheGrint (e.g. 'Travis', 'Stokes'). Leave out for the user."),
+              hole: z.number().int().min(1).max(18),
+              strokes: z.number().int().min(1).max(20),
+              putts: z.number().int().min(0).max(19).optional(),
+            }),
+          )
+          .min(1),
+        date: z.string().optional().describe("YYYY-MM-DD of the round. Defaults to today in `timezone`."),
+        timezone: z.string().optional().describe("IANA time zone for 'today'. Defaults to America/Chicago."),
+      },
+    },
+    async ({ scores, date, timezone = "America/Chicago" }) => {
+      try {
+        const day = date ?? new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date());
+        const client = (ctx.client ??= ctx.createClient());
+        if (!client.loggedIn) await client.login();
+        const { db } = ctx.cache;
+        ctx.cache.ensureMe(client.userId);
+        if (!db.prepare("SELECT 1 FROM golfers WHERE is_me = 0 LIMIT 1").get()) ctx.cache.saveGolfers(await client.listFriends());
+        const me = String(client.userId);
+        const meName = db.prepare("SELECT name FROM golfers WHERE id = ?").get(me)?.name ?? "";
+
+        const problems = [];
+        const resolve = (name) => {
+          const q = (name ?? "").trim().toLowerCase();
+          if (!q || ["me", "i", "myself"].includes(q) || (meName && (meName.toLowerCase() === q || meName.toLowerCase().split(/\s+/).includes(q)))) return me;
+          const hits = db.prepare("SELECT id, name FROM golfers WHERE is_me = 0 AND name LIKE ?").all(`%${name.trim()}%`);
+          const exact = hits.find((h) => h.name?.toLowerCase() === q);
+          if (exact) return String(exact.id);
+          if (hits.length === 1) return String(hits[0].id);
+          problems.push(hits.length ? `"${name}" matches ${hits.map((h) => h.name).join(", ")}; use a fuller name.` : `No TheGrint friend matches "${name}".`);
+          return null;
+        };
+
+        const byGolfer = new Map();
+        for (const sc of scores) {
+          const gid = resolve(sc.player);
+          if (!gid) continue;
+          if (!byGolfer.has(gid)) byGolfer.set(gid, []);
+          byGolfer.get(gid).push(sc);
+        }
+
+        const nameOf = (id) => db.prepare("SELECT name FROM golfers WHERE id = ?").get(id)?.name ?? id;
+        const saved = [];
+        for (const [gid, list] of byGolfer) {
+          const today = (await client.listRoundsFor(gid, { maxPages: 1 })).filter((r) => r.date === day);
+          if (!today.length) {
+            problems.push(`${nameOf(gid)} has no round dated ${day} on TheGrint yet.`);
+            continue;
+          }
+          const round = today[0];
+          try {
+            const after = await client.updateHoleScores(round, list);
+            for (const sc of list) {
+              const h = after.holes[sc.hole - 1];
+              const ok = h.strokes === sc.strokes && (sc.putts === undefined || h.putts === sc.putts);
+              const entry = { player: nameOf(gid), hole: sc.hole, strokes: h.strokes, putts: h.putts, round_id: round.id };
+              if (ok) saved.push(entry);
+              else problems.push(`${nameOf(gid)} hole ${sc.hole}: TheGrint still shows ${h.strokes ?? "nothing"}${h.putts != null ? ` (${h.putts} putts)` : ""} after saving ${sc.strokes}${sc.putts !== undefined ? ` (${sc.putts} putts)` : ""}. It may not let you edit this round.`);
+            }
+          } catch (e) {
+            problems.push(`${nameOf(gid)}: ${e.message}`);
+          }
+        }
+        return { ...text({ date: day, saved, problems }), ...(saved.length ? {} : { isError: true }) };
+      } catch (e) {
+        return fail(`Could not save scores: ${e.message}`);
       }
     },
   );
